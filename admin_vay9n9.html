@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>0x4645｜教員モニター</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+  <style>
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@700;800;900&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&family=Noto+Sans+JP:wght@400;500;700;800&family=Shippori+Mincho:wght@700;800&display=swap');
+
+:root {
+  --bg-black: #030303;
+  --bg-panel: #0c0c0d;
+  --vivant-red: #dc2626;
+  --vivant-red-bright: #ff2424;
+}
+
+body {
+  font-family: 'Inter', 'Noto Sans JP', -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-black);
+  background-image:
+    radial-gradient(ellipse at 50% 0%, rgba(220, 38, 38, 0.16), transparent 52%),
+    radial-gradient(circle at 85% 95%, rgba(153, 27, 27, 0.14), transparent 42%),
+    linear-gradient(180deg, #050505 0%, #000000 100%);
+  color: #f4f4f5;
+  min-height: 100vh;
+}
+
+.font-vivant {
+  font-family: 'Cinzel', 'Shippori Mincho', Georgia, serif;
+}
+
+.font-mincho {
+  font-family: 'Shippori Mincho', 'Noto Sans JP', serif;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+.vivant-red-text {
+  color: #ef1f1f;
+  text-shadow: 0 0 22px rgba(239, 31, 31, 0.45), 0 2px 6px rgba(0, 0, 0, 0.9);
+}
+
+.glass-panel {
+  background: rgba(12, 12, 14, 0.92);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(220, 38, 38, 0.30);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.7);
+}
+
+.desert-grid {
+  background-size: 40px 40px;
+  background-image:
+    linear-gradient(to right, rgba(220, 38, 38, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(220, 38, 38, 0.05) 1px, transparent 1px);
+}
+
+.crimson-seal {
+  border: 1.5px solid #ef1f1f;
+  color: #ff4d4d;
+  background: rgba(127, 29, 29, 0.35);
+  letter-spacing: 0.2em;
+}
+
+@keyframes pulse-border {
+  0%, 100% { border-color: rgba(239, 31, 31, 0.55); box-shadow: 0 0 0 0 rgba(239, 31, 31, 0.4); }
+  50% { border-color: rgba(255, 42, 42, 1); box-shadow: 0 0 24px 4px rgba(239, 31, 31, 0.35); }
+}
+.animate-lock-alert {
+  animation: pulse-border 1.5s ease-in-out infinite;
+}
+
+.toast-enter {
+  animation: toastSlide 0.25s ease-out;
+}
+@keyframes toastSlide {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+</style>
+</head>
+<body class="desert-grid antialiased selection:bg-amber-500/30 selection:text-white">
+  <div id="toast-container" class="fixed top-4 right-4 z-[60] flex flex-col gap-2 max-w-sm"></div>
+  <div id="app-root"></div>
+  <div id="modal-root"></div>
+  
+  <script>window.APP_MODE_LOCK = "ADMIN";</script>
+  <script src="firebase-config.js"></script>
+  <script src="missions.js"></script>
+  <script src="app.js"></script>
+
+</body>
+</html>
