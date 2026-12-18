@@ -144,7 +144,7 @@
       this.roomId = clean;
       this.roomData = this.normalizeRoom(null);
       if (this.isFirebase && this.db) {
-        this.fbRef = this.db.ref("rooms/" + this.roomId);
+        this.fbRef = this.db.ref("fe0x4645_rooms/" + this.roomId);
         this.fbRef.on("value", (snap) => {
           this.roomData = this.normalizeRoom(snap.val());
           this.emit();
@@ -174,7 +174,7 @@
     setGroupCount(count) {
       const n = Math.max(2, Math.min(20, Number(count) || 8));
       if (this.isFirebase && this.db) {
-        this.db.ref("rooms/" + this.roomId + "/settings/groupCount").set(n);
+        this.db.ref("fe0x4645_rooms/" + this.roomId + "/settings/groupCount").set(n);
       } else {
         this.loadLocal();
         this.roomData.settings.groupCount = n;
@@ -185,7 +185,7 @@
 
     mutateTeam(teamKey, updater) {
       if (this.isFirebase && this.db) {
-        const ref = this.db.ref("rooms/" + this.roomId + "/teams/" + teamKey);
+        const ref = this.db.ref("fe0x4645_rooms/" + this.roomId + "/teams/" + teamKey);
         ref.transaction((current) => {
           return updater(current ? JSON.parse(JSON.stringify(current)) : null);
         });
@@ -209,7 +209,7 @@
 
     clearRoom() {
       if (this.isFirebase && this.db) {
-        this.db.ref("rooms/" + this.roomId + "/teams").remove();
+        this.db.ref("fe0x4645_rooms/" + this.roomId + "/teams").remove();
       } else {
         this.loadLocal();
         this.roomData.teams = {};
