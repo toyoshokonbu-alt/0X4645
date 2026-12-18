@@ -59,6 +59,7 @@
   };
 
   const ROOT_PATH = "fe0x4645_rooms/";
+  const ADMIN_ROOM_KEY = "fe0x4645_admin_room";
 
   // ---------- Safe Storage & Sync Engine (Firebase + Local Demo Fallback) ----------
   const Sync = {
@@ -66,7 +67,13 @@
     db: null,
     roomId: "FE2026",
     listeners: [],
-    roomData: { settings: { groupCount: CFG.DEFAULT_GROUP_COUNT || 8 }, teams: {} },
+    roomData: { settings: { groupCount: CFG.DEFAULT_GROUP_COUNT || 8, startedAt: null }, teams: {} },
+    serverOffset: 0,
+
+    // サーバー時刻に合わせた現在時刻（端末ごとの時計のズレを補正）
+    now() {
+      return Date.now() + (this.serverOffset || 0);
+    },
     bc: null,
     fbRef: null,
 
@@ -79,6 +86,9 @@
           }
           this.db = window.firebase.database();
           this.isFirebase = true;
+          this.db.ref(".info/serverTimeOffset").on("value", (snap) => {
+            this.serverOffset = Number(snap.val()) || 0;
+          });
         } catch (e) {
           this.isFirebase = false;
         }
@@ -113,8 +123,9 @@
     normalizeRoom(raw) {
       const base = raw && typeof raw === "object" ? raw : {};
       const gc = Number(base.settings && base.settings.groupCount) || CFG.DEFAULT_GROUP_COUNT || 8;
+      const st = Number(base.settings && base.settings.startedAt) || null;
       return {
-        settings: { groupCount: Math.max(2, Math.min(20, gc)) },
+        settings: { groupCount: Math.max(2, Math.min(20, gc)), startedAt: st },
         teams: base.teams && typeof base.teams === "object" ? base.teams : {}
       };
     },
@@ -180,6 +191,24 @@
       } else {
         this.loadLocal();
         this.roomData.settings.groupCount = n;
+        this.saveLocal();
+        this.emit();
+      }
+    },
+
+    getStartedAt() {
+      return (this.roomData && this.roomData.settings && this.roomData.settings.startedAt) || null;
+    },
+
+    // val: "server"=今すぐ開始 / null=開始前に戻す
+    setStartedAt(val) {
+      if (this.isFirebase && this.db) {
+        const ref = this.db.ref(ROOT_PATH + this.roomId + "/settings/startedAt");
+        if (val === "server") ref.set(window.firebase.database.ServerValue.TIMESTAMP);
+        else ref.remove();
+      } else {
+        this.loadLocal();
+        this.roomData.settings.startedAt = val === "server" ? Date.now() : null;
         this.saveLocal();
         this.emit();
       }
@@ -284,9 +313,11 @@
     clearRoom() {
       if (this.isFirebase && this.db) {
         this.db.ref(ROOT_PATH + this.roomId + "/teams").remove();
+        this.db.ref(ROOT_PATH + this.roomId + "/settings/startedAt").remove();
       } else {
         this.loadLocal();
         this.roomData.teams = {};
+        this.roomData.settings.startedAt = null;
         this.saveLocal();
         this.emit();
       }
@@ -306,6 +337,18 @@
   function sanitizeKey(name) {
     const clean = String(name || "").trim().replace(/[.#$\[\]\/]/g, "_");
     return clean || "team_1";
+  }
+
+  // 全チーム共通：教員がスタートを押した時刻からの経過
+  function isStarted() {
+    return Boolean(Sync.getStartedAt());
+  }
+
+  function gameElapsed(team) {
+    const st = Sync.getStartedAt();
+    if (!st) return 0;
+    const end = team && team.completedAt ? team.completedAt : Sync.now();
+    return Math.max(0, end - st);
   }
 
   function formatDuration(ms) {
@@ -419,6 +462,8 @@
   const State = {
     view: MODE_LOCK === "ADMIN" ? "ADMIN" : "STUDENT",
     projectorMode: false,
+    isProjectorWindow: false,
+    lastStarted: null,
     showAnswerSheet: false,
     roomId: "FE2026",
     selectedTeamNum: 1,
@@ -514,6 +559,10 @@
   }
 
   function openFileQuiz(missionId, fileId) {
+    if (!isStarted()) {
+      showToast("まだ作戦開始前です。教員の合図を待とう。", "warn");
+      return;
+    }
     const team = Sync.getTeams()[State.teamKey];
     if (!team) return;
     const ms = ensureMissionState(team, missionId);
@@ -641,6 +690,11 @@
     if (!mission) return;
     const ms = ensureMissionState(team, mission.id);
     const now = Date.now();
+    const tnow = Sync.now();
+    if (!isStarted()) {
+      showToast("まだ作戦開始前です。", "warn");
+      return;
+    }
 
     if (ms.pwLocked) {
       showToast("入力回数上限によりロック中です。司令官（教員）に解除を依頼してください。", "error");
@@ -659,11 +713,11 @@
       Sync.mutateTeam(State.teamKey, (cur) => {
         if (!cur) return cur;
         const mState = ensureMissionState(cur, mission.id);
-        mState.clearedAt = now;
+        mState.clearedAt = tnow;
         const nextIdx = (cur.currentMissionIdx || 0) + 1;
         cur.currentMissionIdx = nextIdx;
         if (nextIdx >= MISSIONS.length) {
-          cur.completedAt = now;
+          cur.completedAt = tnow;
         } else {
           ensureMissionState(cur, MISSIONS[nextIdx].id);
         }
@@ -713,7 +767,7 @@
   }
 
   function adminAdvanceTeam(teamKey) {
-    const now = Date.now();
+    const now = Sync.now();
     Sync.mutateTeam(teamKey, (cur) => {
       if (!cur) return cur;
       if (cur.currentMissionIdx >= MISSIONS.length) return cur;
@@ -789,6 +843,7 @@
       }
     ];
     demos.forEach((d) => Sync.mutateTeam(d.key, () => d.data));
+    if (!isStarted()) Sync.setStartedAt("server");
     showToast("デモ用チーム（チーム1〜3）を追加しました！投影モードも確認できます。", "success");
   }
 
@@ -803,7 +858,7 @@
       const isClear = mIdx >= MISSIONS.length;
       const curMission = MISSIONS[Math.min(mIdx, MISSIONS.length - 1)];
       const unlocked = isClear ? 8 : countUnlocked(t, curMission.id);
-      const elapsed = (t.completedAt || now) - (t.startedAt || now);
+      const elapsed = gameElapsed(t);
       const curState = (!isClear && t.missions && t.missions[String(curMission.id)]) || {};
       const penalty = penaltyMs(t);
       const score = elapsed + penalty;
@@ -957,8 +1012,36 @@
     const mIdx = team.currentMissionIdx || 0;
     const members = namedMembers(team).map(([, m]) => m.name);
 
+    if (!isStarted() && mIdx < MISSIONS.length) {
+      return `
+        <main class="max-w-2xl mx-auto px-4 py-10 md:py-16">
+          <div class="glass-panel rounded-2xl p-7 md:p-10 text-center border-red-600/50 relative overflow-hidden">
+            <div class="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-transparent via-red-600 to-transparent opacity-80"></div>
+            <div class="text-xs font-vivant font-bold text-red-500 tracking-[0.3em] mb-2">STANDBY</div>
+            <h2 class="text-2xl md:text-3xl font-extrabold font-mincho text-white mb-2">作戦開始の合図を待機中</h2>
+            <p class="text-sm text-zinc-400 mb-6">司令官（教員）がスタートを押すと、全チーム同時に操作とタイマーが始まります。</p>
+            <div class="inline-flex flex-col items-center gap-2 rounded-xl bg-black/60 border border-zinc-800 px-6 py-4 mb-6">
+              <div class="text-xs text-zinc-400">ルーム <span class="font-mono-tech font-bold text-red-300">${escHtml(State.roomId)}</span></div>
+              <div class="text-xl font-extrabold text-red-400">${escHtml(team.teamName)}</div>
+              <div class="text-sm text-zinc-200">${escHtml(members.join("・") || "—")}</div>
+            </div>
+            <div class="text-left rounded-xl bg-black/50 border border-zinc-800 p-4 text-xs text-zinc-400 space-y-1 max-w-md mx-auto">
+              <p class="font-bold text-red-300">⚡ 開始前に確認</p>
+              <p>• 8つのファイルを誰が担当するか、今のうちに相談しておこう</p>
+              <p>• 断片の中身は解読した本人にしか見えない → 声で共有</p>
+              <p>• 知識ミス1回＝順位タイム＋${CFG.KNOWLEDGE_PENALTY_SECONDS}秒</p>
+            </div>
+            <div class="mt-6 flex items-center justify-center gap-2 text-sm text-zinc-400">
+              <span class="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse"></span>待機中…
+            </div>
+            <button data-action="leave-team" class="mt-6 px-4 py-2 rounded-lg bg-zinc-800 hover:bg-stone-700 text-zinc-300 text-xs font-semibold transition">チームを選び直す</button>
+          </div>
+        </main>
+      `;
+    }
+
     if (mIdx >= MISSIONS.length) {
-      const rawMs = (team.completedAt || now) - (team.startedAt || now);
+      const rawMs = gameElapsed(team);
       const clearTime = formatDuration(rawMs);
       const rankTime = formatDuration(rawMs + penaltyMs(team));
       return `
@@ -1027,7 +1110,7 @@
     const attemptsUsed = ms.pwAttempts || 0;
     const attemptsLeft = Math.max(0, CFG.PASSWORD_MAX_ATTEMPTS - attemptsUsed);
     const cooldownSec = ms.pwCooldownUntil && now < ms.pwCooldownUntil ? Math.ceil((ms.pwCooldownUntil - now) / 1000) : 0;
-    const elapsed = formatDuration(now - (team.startedAt || now));
+    const elapsed = formatDuration(gameElapsed(team));
 
     const prevInput = document.getElementById("master-pw-input");
     const savedPwDraft = prevInput ? prevInput.value : "";
@@ -1226,13 +1309,19 @@
                 </div>
               </div>
               <div class="flex items-center gap-4">
+                <div class="px-5 py-3 rounded-2xl bg-zinc-950 border ${isStarted() ? "border-red-600/55" : "border-amber-500/60"} text-center min-w-[170px]">
+                  <div class="text-xs text-zinc-400 font-bold tracking-wider">${isStarted() ? "MISSION TIME" : "STANDBY"}</div>
+                  <div class="text-3xl font-mono-tech font-extrabold ${isStarted() ? "text-white" : "text-amber-300"} tracking-widest">${isStarted() ? formatDuration(gameElapsed(null)) : "開始待ち"}</div>
+                </div>
                 <div class="px-5 py-3 rounded-2xl bg-zinc-950 border border-red-600/55 text-center">
                   <div class="text-xs text-zinc-400 font-bold tracking-wider">ROOM CODE</div>
                   <div class="text-3xl font-mono-tech font-extrabold text-red-400 tracking-widest">${escHtml(State.roomId)}</div>
                 </div>
-                <button data-action="toggle-projector" class="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-sm font-bold border border-zinc-600 transition">
-                  管理画面へ戻る
-                </button>
+                ${State.isProjectorWindow ? `
+                  <button data-action="fullscreen" class="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-sm font-bold border border-zinc-600 transition">⛶ 全画面</button>
+                ` : `
+                  <button data-action="toggle-projector" class="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-sm font-bold border border-zinc-600 transition">管理画面へ戻る</button>
+                `}
               </div>
             </div>
 
@@ -1279,7 +1368,7 @@
                         ${stageBadge}
                         <div class="text-right min-w-[100px]">
                           <div class="text-xs text-zinc-400">${isClear ? "順位タイム" : "経過時間"}</div>
-                          <div class="text-2xl md:text-3xl font-mono-tech font-extrabold ${isClear ? "text-red-400" : "text-white"}">${formatDuration(isClear ? score : elapsed)}</div>
+                          <div class="text-2xl md:text-3xl font-mono-tech font-extrabold ${isClear ? "text-red-400" : "text-white"}">${isStarted() ? formatDuration(isClear ? score : elapsed) : "--:--"}</div>
                           <div class="text-xs text-zinc-500 font-mono-tech">${isClear ? `実${formatDuration(elapsed)} ＋ミス${formatDuration(penalty)}` : `ペナルティ +${formatDuration(penalty)}`}</div>
                         </div>
                       </div>
@@ -1323,9 +1412,22 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2.5">
-            <button data-action="toggle-projector"
+            ${isStarted() ? `
+              <div class="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/50">
+                <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span class="text-xs text-emerald-200 font-bold">作戦中</span>
+                <span class="font-mono-tech font-extrabold text-white text-lg">${formatDuration(gameElapsed(null))}</span>
+                <button data-action="admin-unstart" class="ml-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-400 text-[11px] font-bold border border-zinc-700" title="開始前の状態に戻す">■ 開始前に戻す</button>
+              </div>
+            ` : `
+              <button data-action="admin-start"
+                class="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-700 to-emerald-500 hover:from-emerald-600 hover:to-emerald-400 text-white font-extrabold text-base tracking-wider shadow-lg shadow-emerald-950/50 transition">
+                ▶ ゲームスタート
+              </button>
+            `}
+            <button data-action="open-projector"
               class="px-4 py-2.5 rounded-xl bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 text-white font-extrabold text-sm shadow-lg shadow-amber-950/50 transition">
-              📺 プロジェクター投影モード
+              📺 投影画面を別ウィンドウで開く
             </button>
             <button data-action="toggle-answers"
               class="px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-red-400 text-xs font-bold border border-red-600/45 transition">
@@ -1409,7 +1511,7 @@
                       </div>
                       <div class="text-right">
                         <div class="text-[11px] text-zinc-400">${isClear ? "順位タイム" : "経過"}</div>
-                        <div class="text-lg font-mono-tech font-bold text-white">${formatDuration(isClear ? score : elapsed)}</div>
+                        <div class="text-lg font-mono-tech font-bold text-white">${isStarted() ? formatDuration(isClear ? score : elapsed) : "--:--"}</div>
                         <div class="text-[10px] text-zinc-500 font-mono-tech">ペナ +${formatDuration(penalty)}</div>
                       </div>
                     </div>
@@ -1641,6 +1743,21 @@
   }
 
   function onSyncUpdate() {
+    const started = isStarted();
+    const startChanged = State.lastStarted !== null && State.lastStarted !== started;
+    State.lastStarted = started;
+    if (State.view !== "ADMIN" && State.teamKey && startChanged) {
+      if (started) {
+        Sound.missionClear();
+        showToast("🚨 作戦開始！タイマーが動き始めた。", "success");
+      } else {
+        showToast("教員が作戦を一時停止しました。待機してください。", "warn");
+        State.activeFileId = null;
+        State.activeMissionId = null;
+        State.quizViewerMode = false;
+        renderModal();
+      }
+    }
     if (State.view === "ADMIN") {
       const tag = document.activeElement && document.activeElement.tagName;
       if (tag !== "INPUT") scheduleRender();
@@ -1660,7 +1777,7 @@
       handleKicked();
       return;
     }
-    const sig = teamSig(team);
+    const sig = teamSig(team) + "|" + (Sync.getStartedAt() || 0);
     if (sig === lastTeamSig) return;
     lastTeamSig = sig;
     scheduleRender();
@@ -1724,9 +1841,10 @@
       } else if (action === "admin-set-room") {
         const inp = document.getElementById("admin-room-input");
         if (inp) {
-          State.roomId = inp.value.trim().toUpperCase() || "FE2026";
+          State.roomId = inp.value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "FE2026";
           Sync.setRoom(State.roomId);
-          showToast(`ルーム「${State.roomId}」に切り替えました。`, "info");
+          try { window.localStorage.setItem(ADMIN_ROOM_KEY, State.roomId); } catch (e) {}
+          showToast(`ルーム「${State.roomId}」に切り替えました。開いている投影画面も切り替わります。`, "info");
           renderApp();
         }
       } else if (action === "admin-set-groups") {
@@ -1753,6 +1871,36 @@
         adminUnlockTeam(btn.getAttribute("data-team"));
       } else if (action === "admin-advance") {
         adminAdvanceTeam(btn.getAttribute("data-team"));
+      } else if (action === "admin-start") {
+        State.confirmModal = {
+          title: "作戦を開始しますか？",
+          message: "全チームの操作とタイマーが同時に始まります。",
+          onConfirm: () => {
+            Sync.setStartedAt("server");
+            Sound.missionClear();
+            showToast("作戦開始！タイマーが動き始めました。", "success");
+          }
+        };
+        renderModal();
+      } else if (action === "admin-unstart") {
+        State.confirmModal = {
+          title: "開始前の状態に戻しますか？",
+          message: "タイマーが止まり、生徒は待機画面に戻ります（各チームの進捗は残ります）。もう一度スタートを押すと0:00から計測し直します。",
+          onConfirm: () => {
+            Sync.setStartedAt(null);
+            showToast("開始前の状態に戻しました。", "info");
+          }
+        };
+        renderModal();
+      } else if (action === "open-projector") {
+        const url = location.pathname + "?projector=1&room=" + encodeURIComponent(State.roomId);
+        const w = window.open(url, "fe0x4645_projector", "width=1280,height=760");
+        if (!w) showToast("ポップアップがブロックされました。ブラウザでこのサイトのポップアップを許可してください。", "error");
+        else showToast("投影画面を別ウィンドウで開きました。プロジェクター側の画面へ移動して「全画面」を押してください。", "info");
+      } else if (action === "fullscreen") {
+        const el = document.documentElement;
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
       } else if (action === "admin-kick") {
         const tk = btn.getAttribute("data-team");
         const mk = btn.getAttribute("data-member");
@@ -1809,7 +1957,7 @@
         ev.preventDefault();
         submitMasterPassword();
       }
-      if (ev.key === "Escape" && State.projectorMode) {
+      if (ev.key === "Escape" && State.projectorMode && !State.isProjectorWindow) {
         State.projectorMode = false;
         renderApp();
       }
@@ -1837,7 +1985,7 @@
         const team = Sync.getTeams()[State.teamKey];
         if (team && (team.currentMissionIdx || 0) < MISSIONS.length) {
           const tEl = document.getElementById("student-timer");
-          if (tEl) tEl.textContent = formatDuration(now - (team.startedAt || now));
+          if (tEl) tEl.textContent = formatDuration(gameElapsed(team));
           const m = MISSIONS[team.currentMissionIdx || 0];
           const ms = team.missions && team.missions[String(m.id)];
           if (ms && ms.pwCooldownUntil && now <= ms.pwCooldownUntil + 1200) {
@@ -1847,7 +1995,7 @@
       }
       if (State.view === "ADMIN") {
         const activeTag = document.activeElement && document.activeElement.tagName;
-        if (activeTag !== "INPUT" && Object.keys(Sync.getTeams()).length > 0) {
+        if (activeTag !== "INPUT" && (isStarted() || Object.keys(Sync.getTeams()).length > 0)) {
           scheduleRender();
         }
       }
@@ -1857,6 +2005,27 @@
   }
 
   window.addEventListener("DOMContentLoaded", () => {
+    if (MODE_LOCK === "ADMIN") {
+      const params = new URLSearchParams(location.search);
+      let room = params.get("room");
+      if (!room) {
+        try { room = window.localStorage.getItem(ADMIN_ROOM_KEY); } catch (e) {}
+      }
+      if (room) State.roomId = room.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "FE2026";
+      if (params.get("projector") === "1") {
+        State.projectorMode = true;
+        State.isProjectorWindow = true;
+        document.title = CFG.GAME_TITLE + "｜投影画面";
+        // 管理画面でルームを切り替えたら投影画面も追従
+        window.addEventListener("storage", (ev) => {
+          if (ev.key === ADMIN_ROOM_KEY && ev.newValue) {
+            State.roomId = ev.newValue;
+            Sync.setRoom(State.roomId);
+            renderApp();
+          }
+        });
+      }
+    }
     Sync.init();
     Sync.subscribe(onSyncUpdate);
     Sync.setRoom(State.roomId);
