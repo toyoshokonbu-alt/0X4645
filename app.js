@@ -58,6 +58,8 @@
     }
   };
 
+  const ROOT_PATH = "fe0x4645_rooms/";
+
   // ---------- Safe Storage & Sync Engine (Firebase + Local Demo Fallback) ----------
   const Sync = {
     isFirebase: false,
@@ -144,7 +146,7 @@
       this.roomId = clean;
       this.roomData = this.normalizeRoom(null);
       if (this.isFirebase && this.db) {
-        this.fbRef = this.db.ref("fe0x4645_rooms/" + this.roomId);
+        this.fbRef = this.db.ref(ROOT_PATH + this.roomId);
         this.fbRef.on("value", (snap) => {
           this.roomData = this.normalizeRoom(snap.val());
           this.emit();
@@ -174,7 +176,7 @@
     setGroupCount(count) {
       const n = Math.max(2, Math.min(20, Number(count) || 8));
       if (this.isFirebase && this.db) {
-        this.db.ref("fe0x4645_rooms/" + this.roomId + "/settings/groupCount").set(n);
+        this.db.ref(ROOT_PATH + this.roomId + "/settings/groupCount").set(n);
       } else {
         this.loadLocal();
         this.roomData.settings.groupCount = n;
@@ -185,7 +187,7 @@
 
     mutateTeam(teamKey, updater) {
       if (this.isFirebase && this.db) {
-        const ref = this.db.ref("fe0x4645_rooms/" + this.roomId + "/teams/" + teamKey);
+        const ref = this.db.ref(ROOT_PATH + this.roomId + "/teams/" + teamKey);
         ref.transaction((current) => {
           return updater(current ? JSON.parse(JSON.stringify(current)) : null);
         });
@@ -207,9 +209,81 @@
       this.mutateTeam(teamKey, () => null);
     },
 
+    // ---- 接続状態（プレゼンス） ----
+    presence: null,
+
+    memberRef(teamKey, memberKey) {
+      return this.db.ref(ROOT_PATH + this.roomId + "/teams/" + teamKey + "/members/" + memberKey);
+    },
+
+    // 自分のメンバー情報が「まだ存在する場合だけ」更新する（退出させられた後に復活させない）
+    touchMember(teamKey, memberKey, online) {
+      if (this.isFirebase && this.db) {
+        this.memberRef(teamKey, memberKey).transaction((cur) => {
+          if (!cur || !cur.name) return; // undefined = 中止
+          cur.online = online;
+          cur.lastSeen = Date.now();
+          return cur;
+        });
+      } else {
+        this.loadLocal();
+        const t = this.roomData.teams[teamKey];
+        const m = t && t.members && t.members[memberKey];
+        if (m && m.name) {
+          m.online = online;
+          m.lastSeen = Date.now();
+          this.saveLocal();
+        }
+      }
+    },
+
+    presenceStart(teamKey, memberKey) {
+      this.presenceStop();
+      const pres = { teamKey, memberKey, timer: null, connRef: null };
+      this.presence = pres;
+      if (this.isFirebase && this.db) {
+        pres.connRef = this.db.ref(".info/connected");
+        pres.connRef.on("value", (snap) => {
+          if (snap.val() === true && this.presence === pres) {
+            // 回線が切れたらサーバー側で自動的に「切断」にする
+            this.memberRef(teamKey, memberKey).onDisconnect().update({ online: false });
+            this.touchMember(teamKey, memberKey, true);
+          }
+        });
+      }
+      pres.timer = setInterval(() => this.touchMember(teamKey, memberKey, true), 20000);
+    },
+
+    presenceStop(markOffline) {
+      const pres = this.presence;
+      if (!pres) return;
+      this.presence = null;
+      if (pres.timer) clearInterval(pres.timer);
+      if (pres.connRef) pres.connRef.off();
+      if (this.isFirebase && this.db) {
+        try { this.memberRef(pres.teamKey, pres.memberKey).onDisconnect().cancel(); } catch (e) {}
+      }
+      if (markOffline) this.touchMember(pres.teamKey, pres.memberKey, false);
+    },
+
+    // 教員による退出：メンバー削除＋その人の「解析中」表示を消す（解読済み断片の記録は残す）
+    kickMember(teamKey, memberKey, name) {
+      this.mutateTeam(teamKey, (cur) => {
+        if (!cur) return cur;
+        if (cur.members) delete cur.members[memberKey];
+        Object.values(cur.missions || {}).forEach((ms) => {
+          if (!ms || !ms.claiming) return;
+          Object.keys(ms.claiming).forEach((fid) => {
+            if (ms.claiming[fid] && ms.claiming[fid].by === name) delete ms.claiming[fid];
+          });
+        });
+        return cur;
+      });
+    },
+
     clearRoom() {
       if (this.isFirebase && this.db) {
-        this.db.ref("fe0x4645_rooms/" + this.roomId + "/teams").remove();
+        this.db.ref(ROOT_PATH + this.roomId + "/teams").remove();
       } else {
         this.loadLocal();
         this.roomData.teams = {};
@@ -263,6 +337,26 @@
   function countUnlocked(team, missionId) {
     if (!team || !team.missions || !team.missions[String(missionId)]) return 0;
     return Object.keys(team.missions[String(missionId)].unlockedFiles || {}).length;
+  }
+
+  // 名前のあるメンバーだけを数える（切断処理で残った名前なしの残骸は無視）
+  function namedMembers(team) {
+    return Object.entries((team && team.members) || {}).filter(([, m]) => m && m.name);
+  }
+
+  function memberStatus(m, now) {
+    if (!m) return "unknown";
+    if (m.online === false) return "off";
+    if (m.online === true) return m.lastSeen && now - m.lastSeen > 75000 ? "idle" : "on";
+    return "unknown";
+  }
+
+  // 生徒画面の再描画判定用：接続状態の更新（lastSeen 等）では描き直さない
+  function teamSig(team) {
+    if (!team) return "null";
+    const copy = Object.assign({}, team);
+    copy.members = namedMembers(team).map(([k, m]) => k + ":" + m.name).sort();
+    return JSON.stringify(copy);
   }
 
   // 断片は「解読した本人」と「自力で閲覧権を取った人」にだけ見える
@@ -337,6 +431,7 @@
     quizLockUntil: 0,
     quizFeedback: null,
     quizViewerMode: false,
+    seenSelf: false,
     clearedModalMission: null,
     confirmModal: null,
     toasts: []
@@ -382,6 +477,7 @@
     State.teamKey = "team_" + num;
     State.playerName = pn;
     lastTeamSig = null;
+    State.seenSelf = false;
     saveSession({ roomId: r, teamNum: num, playerName: pn, quizLockUntil: State.quizLockUntil || 0 });
     Sync.setRoom(r);
 
@@ -401,10 +497,12 @@
       team.teamName = tn;
       team.teamNumber = num;
       if (!team.members) team.members = {};
-      team.members[sanitizeKey(pn)] = { name: pn, lastSeen: now };
+      team.members[sanitizeKey(pn)] = { name: pn, lastSeen: now, online: true };
       ensureMissionState(team, MISSIONS[0].id);
       return team;
     });
+
+    Sync.presenceStart(State.teamKey, sanitizeKey(pn));
 
     if (silent) {
       showToast(`「${tn}」に再接続しました。`, "info");
@@ -762,7 +860,7 @@
     return Array.from({ length: groupCount }, (_, i) => {
       const n = i + 1;
       const t = teams["team_" + n];
-      const count = t && t.members ? Object.keys(t.members).length : 0;
+      const count = namedMembers(t).length;
       const suffix = count > 0 ? `（${count}名参加中）` : "";
       const sel = Number(selectedNum) === n ? "selected" : "";
       return `<option value="${n}" ${sel}>チーム${n}${suffix}</option>`;
@@ -857,7 +955,7 @@
     }
     const now = Date.now();
     const mIdx = team.currentMissionIdx || 0;
-    const members = Object.values(team.members || {}).map((m) => m.name || "隊員");
+    const members = namedMembers(team).map(([, m]) => m.name);
 
     if (mIdx >= MISSIONS.length) {
       const rawMs = (team.completedAt || now) - (team.startedAt || now);
@@ -1265,7 +1363,7 @@
         <section class="space-y-3">
           <div class="flex items-center justify-between">
             <h2 class="text-base font-extrabold text-white">リアルタイム進捗モニター（参加：${teams.length} / ${groupCount}チーム）</h2>
-            <span class="text-xs text-zinc-400">3回誤答でロックされたチームは赤枠表示されます</span>
+            <span class="text-xs text-zinc-400">●緑=接続中 ●黄=応答なし ●灰=切断　✕で退出（本人はロビーから再参加できます）</span>
           </div>
 
           ${teams.length === 0 ? `
@@ -1277,7 +1375,18 @@
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
               ${teams.map((item, idx) => {
                 const { key, team, mIdx, isClear, unlocked, elapsed, score, penalty, curState } = item;
-                const members = Object.values(team.members || {}).map((m) => m.name || "").filter(Boolean);
+                const memberEntries = namedMembers(team);
+                const nowTs = Date.now();
+                const offCount = memberEntries.filter(([, m]) => memberStatus(m, nowTs) === "off").length;
+                const memberChips = memberEntries.map(([mk, m]) => {
+                  const st = memberStatus(m, nowTs);
+                  const dot = st === "on" ? "bg-emerald-400" : st === "idle" ? "bg-amber-400" : st === "off" ? "bg-zinc-600" : "bg-zinc-400";
+                  const label = st === "on" ? "" : st === "idle" ? "応答なし" : st === "off" ? "切断" : "";
+                  return `<span class="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-full bg-black/60 border ${st === "off" ? "border-red-700/70" : st === "idle" ? "border-amber-600/60" : "border-zinc-700"} text-[11px] text-zinc-200">
+                    <span class="w-2 h-2 rounded-full ${dot}"></span>${escHtml(m.name)}${label ? `<span class="${st === "off" ? "text-red-400" : "text-amber-300"} font-bold">${label}</span>` : ""}
+                    <button data-action="admin-kick" data-team="${escHtml(key)}" data-member="${escHtml(mk)}" data-name="${escHtml(m.name)}" title="このメンバーを退出させる" class="ml-0.5 w-5 h-5 rounded-full hover:bg-red-900 text-zinc-500 hover:text-red-200 font-bold leading-none">✕</button>
+                  </span>`;
+                }).join("");
                 const isLocked = !isClear && curState.pwLocked;
                 const pwUsed = curState.pwAttempts || 0;
                 const pct = isClear ? 100 : Math.round((unlocked / 8) * 100);
@@ -1293,7 +1402,10 @@
                             ? `<span class="px-2 py-0.5 rounded-full bg-red-600/20 text-red-400 text-xs font-bold">🏆 全制覇</span>`
                             : `<span class="px-2 py-0.5 rounded-full bg-zinc-900 border border-red-600/50 text-red-400 text-xs font-mono-tech font-bold">MISSION 0${mIdx + 1}</span>`}
                         </div>
-                        <p class="text-xs text-zinc-400 mt-0.5">隊員: ${escHtml(members.join("・") || "未登録")}</p>
+                        <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          ${memberChips || `<span class="text-xs text-zinc-500">隊員未登録</span>`}
+                          ${offCount > 0 ? `<span class="text-[11px] font-bold text-red-400">⚠ 切断 ${offCount}名</span>` : ""}
+                        </div>
                       </div>
                       <div class="text-right">
                         <div class="text-[11px] text-zinc-400">${isClear ? "順位タイム" : "経過"}</div>
@@ -1513,6 +1625,21 @@
     }
   }
 
+  // 教員に退出させられた（またはチームが削除された）とき
+  function handleKicked() {
+    Sync.presenceStop(false);
+    State.teamKey = null;
+    State.activeFileId = null;
+    State.activeMissionId = null;
+    State.quizViewerMode = false;
+    State.clearedModalMission = null;
+    State.seenSelf = false;
+    lastTeamSig = null;
+    clearSession();
+    renderApp();
+    showToast("チームから外れました（教員による退出または通信エラー）。もう一度参加してください。", "warn");
+  }
+
   function onSyncUpdate() {
     if (State.view === "ADMIN") {
       const tag = document.activeElement && document.activeElement.tagName;
@@ -1525,7 +1652,15 @@
     }
     // 生徒は「自分のチーム」が変わったときだけ描き直す
     const team = Sync.getTeams()[State.teamKey];
-    const sig = JSON.stringify(team || null);
+    const myKey = sanitizeKey(State.playerName);
+    const me = team && team.members && team.members[myKey];
+    if (me && me.name) {
+      State.seenSelf = true;
+    } else if (State.seenSelf) {
+      handleKicked();
+      return;
+    }
+    const sig = teamSig(team);
     if (sig === lastTeamSig) return;
     lastTeamSig = sig;
     scheduleRender();
@@ -1559,6 +1694,8 @@
           renderApp();
         }
       } else if (action === "leave-team") {
+        Sync.presenceStop(true);
+        State.seenSelf = false;
         State.teamKey = null;
         State.activeFileId = null;
         State.activeMissionId = null;
@@ -1616,6 +1753,19 @@
         adminUnlockTeam(btn.getAttribute("data-team"));
       } else if (action === "admin-advance") {
         adminAdvanceTeam(btn.getAttribute("data-team"));
+      } else if (action === "admin-kick") {
+        const tk = btn.getAttribute("data-team");
+        const mk = btn.getAttribute("data-member");
+        const nm = btn.getAttribute("data-name");
+        State.confirmModal = {
+          title: `${nm} さんを退出させますか？`,
+          message: "本人の画面はロビーに戻ります。同じ名前で再参加すれば、解読済みの断片もまた見られます。",
+          onConfirm: () => {
+            Sync.kickMember(tk, mk, nm);
+            showToast(`${nm} さんを退出させました。`, "info");
+          }
+        };
+        renderModal();
       } else if (action === "admin-delete") {
         const tk = btn.getAttribute("data-team");
         State.confirmModal = {
